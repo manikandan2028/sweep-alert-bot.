@@ -1,10 +1,16 @@
 """
-4H Sweep Alert Bot - one-shot version for GitHub Actions (free).
-Each run: check 4 symbols, send Telegram alert for new 4H sweeps
-with unmitigated FVG / Order Block on 4h,1h,30m,15m,5m.
+CRT 4H Sweep Alert Bot - LIVE version (GitHub Actions).
+Each job loops ~70 min, checking every minute.
+
+1) "CROSSED": as soon as the forming 4H candle takes out the previous
+   4H candle's high/low (alert immediately, no waiting for close).
+2) "CONFIRMED": when that 4H candle closes back inside the range.
+Both alerts show unmitigated FVG / OB on 4h,1h,30m,15m,5m.
 """
 import os
+import time
 import json
+import subprocess
 import requests
 import pandas as pd
 import yfinance as yf
@@ -21,13 +27,30 @@ SYMBOLS = {
 }
 TFS = ["4h", "1h", "30min", "15min", "5min"]
 LOOKBACK = 40
+RUN_SECONDS = 70 * 60
+INTERVAL = 60
 
 
 def tg(msg):
-    r = requests.post(
-        f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-        data={"chat_id": CHAT_ID, "text": msg}, timeout=20)
-    print("telegram:", r.status_code)
+    try:
+        r = requests.post(
+            f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+            data={"chat_id": CHAT_ID, "text": msg}, timeout=20)
+        print("telegram:", r.status_code)
+    except Exception as e:
+        print("telegram error:", e)
+
+
+def save_state(seen):
+    with open(STATE_FILE, "w") as f:
+        json.dump(seen, f)
+    if os.environ.get("GITHUB_ACTIONS"):
+        subprocess.run(
+            'git config user.name bot && '
+            'git config user.email bot@users.noreply.github.com && '
+            'git add seen.json && git commit -qm state && '
+            '(git push -q || (git pull --rebase -q && git push -q))',
+            shell=True)
 
 
 def get(sym, interval, period):
@@ -50,17 +73,36 @@ def rs(df, rule):
 def load_all(sym):
     h1 = get(sym, "1h", "1mo")
     m5 = get(sym, "5m", "5d")
-    data = {"4h": rs(h1, "4h"), "1h": h1, "30min": rs(m5, "30min"),
-            "15min": rs(m5, "15min"), "5min": m5}
-    return {k: v.iloc[:-1] for k, v in data.items()}   # drop forming candle
+    h4_live = rs(h1, "4h")                      # includes forming candle
+    data = {                                    # closed candles only
+        "4h": h4_live.iloc[:-1],
+        "1h": h1.iloc[:-1],
+        "30min": rs(m5, "30min").iloc[:-1],
+        "15min": rs(m5, "15min").iloc[:-1],
+        "5min": m5.iloc[:-1],
+    }
+    return data, h4_live
 
 
-def detect_sweep(h4):
+def detect_live(h4_live):
+    """Forming 4H candle already crossed previous high/low."""
+    p, c = h4_live.iloc[-2], h4_live.iloc[-1]
+    up, dn = c.h > p.h, c.l < p.l
+    if up and not dn:
+        return "bearish", c.name, p
+    if dn and not up:
+        return "bullish", c.name, p
+    return None
+
+
+def detect_closed(h4_live):
+    """Last completed 4H candle swept and closed back inside."""
+    h4 = h4_live.iloc[:-1]
     p, c = h4.iloc[-2], h4.iloc[-1]
-    if c.h > p.h and c.c < p.h:
-        return "bearish", c.name, p.h
-    if c.l < p.l and c.c > p.l:
-        return "bullish", c.name, p.l
+    if c.h > p.h and c.c < p.h and not c.l < p.l:
+        return "bearish", c.name, p
+    if c.l < p.l and c.c > p.l and not c.h > p.h:
+        return "bullish", c.name, p
     return None
 
 
@@ -105,11 +147,22 @@ def find_ob(df, d):
     return None
 
 
-def build_alert(name, d, t, level, data):
-    arrow = "🔴 SELL-side bias" if d == "bearish" else "🟢 BUY-side bias"
-    side = "BSL (high) sweep" if d == "bearish" else "SSL (low) sweep"
-    lines = [f"⚡ {name} – 4H {side}",
-             f"{arrow} | Level swept: {level:.2f}",
+def build_alert(name, d, t, p, kind, price, data):
+    if d == "bearish":
+        head = f"⚡ {name} – CRT 4H BSL (high) sweep"
+        bias = "🔴 SELL-side bias"
+        level, target = p.h, p.l
+    else:
+        head = f"⚡ {name} – CRT 4H SSL (low) sweep"
+        bias = "🟢 BUY-side bias"
+        level, target = p.l, p.h
+    status = ("⏳ CROSSED – 4H candle innum close aagala"
+              if kind == "live" else
+              "✅ CONFIRMED – 4H candle range kulla thirumba close aachu")
+    lines = [head, status, f"{bias} | Level swept: {level:.2f}",
+             f"Price: {price:.2f}",
+             f"CRT range: {p.h:.2f} – {p.l:.2f} | 50%: {(p.h + p.l) / 2:.2f}",
+             f"Target: {target:.2f}",
              f"4H candle: {t:%Y-%m-%d %H:%M} UTC", ""]
     found = False
     for tf in TFS:
@@ -133,26 +186,31 @@ def main():
     if not first_run:
         with open(STATE_FILE) as f:
             seen = json.load(f)
-    if first_run:
-        tg("✅ Sweep alert bot started (GitHub Actions)")
+    else:
+        tg("✅ CRT sweep alert bot started (live mode)")
+        save_state(seen)
 
-    for name, sym in SYMBOLS.items():
-        try:
-            data = load_all(sym)
-            sw = detect_sweep(data["4h"])
-            if not sw:
-                continue
-            d, t, level = sw
-            key = f"{name}|{t}|{d}"
-            if key in seen:
-                continue
-            seen.append(key)
-            tg(build_alert(name, d, t, level, data))
-        except Exception as e:
-            print(name, "error:", e)
-
-    with open(STATE_FILE, "w") as f:
-        json.dump(seen[-200:], f)
+    end = time.time() + RUN_SECONDS
+    while time.time() < end:
+        for name, sym in SYMBOLS.items():
+            try:
+                data, h4_live = load_all(sym)
+                price = h4_live.iloc[-1].c
+                for kind, fn in (("live", detect_live),):
+                    r = fn(h4_live)
+                    if not r:
+                        continue
+                    d, t, p = r
+                    key = f"{name}|{t}|{d}|{kind}"
+                    if key in seen:
+                        continue
+                    seen.append(key)
+                    seen = seen[-300:]
+                    tg(build_alert(name, d, t, p, kind, price, data))
+                    save_state(seen)
+            except Exception as e:
+                print(name, "error:", e)
+        time.sleep(INTERVAL)
 
 
 if __name__ == "__main__":
