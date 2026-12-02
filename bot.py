@@ -1,11 +1,10 @@
 """
-CRT 4H Sweep Alert Bot - LIVE version (GitHub Actions).
-Each job loops ~70 min, checking every minute.
+CRT 4H Sweep Alert Bot (TradingView data, IST time, simple alerts)
 
-1) "CROSSED": as soon as the forming 4H candle takes out the previous
-   4H candle's high/low (alert immediately, no waiting for close).
-2) "CONFIRMED": when that 4H candle closes back inside the range.
-Both alerts show unmitigated FVG / OB on 4h,1h,30m,15m,5m.
+Candle 1 = previous 4H candle (CRT range).
+Candle 2 (forming) crosses candle 1 low  -> BUY SIDE alert
+Candle 2 (forming) crosses candle 1 high -> SELL SIDE alert
+Alert comes the moment price crosses (no waiting for the close).
 """
 import os
 import time
@@ -13,24 +12,48 @@ import json
 import subprocess
 import requests
 import pandas as pd
+
+os.environ["TZ"] = "UTC"          # tvdatafeed returns local-time stamps
+time.tzset()
+
+try:
+    from tvDatafeed import TvDatafeed, Interval
+except Exception:                  # TradingView lib missing -> Yahoo fallback
+    TvDatafeed = None
+
 import yfinance as yf
 
 TOKEN = os.environ["TG_TOKEN"]
 CHAT_ID = os.environ["TG_CHAT_ID"]
 STATE_FILE = "seen.json"
 
+# name: (TradingView symbol, TradingView exchange, Yahoo fallback symbol)
+# Un chart-la symbol per-a tap panni exchange (OANDA / FXCM / TVC...) paaru,
+# vera irundha inga maathu.
 SYMBOLS = {
-    "US30": "YM=F",
-    "NAS100": "NQ=F",
-    "GER40": "^GDAXI",
-    "XAUUSD": "GC=F",
+    "US30":   ("US30USD",   "OANDA", "YM=F"),
+    "NAS100": ("NAS100USD", "OANDA", "NQ=F"),
+    "GER40":  ("DE30EUR",   "OANDA", "^GDAXI"),
+    "XAUUSD": ("XAUUSD",    "OANDA", "XAUUSD=X"),
 }
+# Yahoo fallback mattum: 4H candle start alignment (UTC)
+H4_OFFSET = {"YM=F": "0h", "NQ=F": "0h", "^GDAXI": "0h", "XAUUSD=X": "2h"}
+
 TFS = ["4h", "1h", "30min", "15min", "5min"]
 LOOKBACK = 40
 RUN_SECONDS = 70 * 60
 INTERVAL = 60
+IST = "Asia/Kolkata"
+
+TV_TF = {}
+if TvDatafeed:
+    TV_TF = {"4h": Interval.in_4_hour, "1h": Interval.in_1_hour,
+             "30min": Interval.in_30_minute, "15min": Interval.in_15_minute,
+             "5min": Interval.in_5_minute}
+_tv = None
 
 
+# ---------- helpers ----------
 def tg(msg):
     try:
         r = requests.post(
@@ -53,7 +76,27 @@ def save_state(seen):
             shell=True)
 
 
-def get(sym, interval, period):
+# ---------- data: TradingView ----------
+def tv_get(sym, exch, tf, n):
+    global _tv
+    try:
+        if _tv is None:
+            _tv = TvDatafeed()
+        df = _tv.get_hist(symbol=sym, exchange=exch,
+                          interval=TV_TF[tf], n_bars=n)
+    except Exception:
+        _tv = None
+        raise
+    if df is None or len(df) < 5:
+        raise RuntimeError(f"TradingView no data {exch}:{sym} {tf}")
+    df = df.rename(columns={"open": "o", "high": "h", "low": "l", "close": "c"})
+    df = df[["o", "h", "l", "c"]].astype(float)
+    df.index = pd.to_datetime(df.index).tz_localize("UTC")
+    return df
+
+
+# ---------- data: Yahoo fallback ----------
+def get_y(sym, interval, period):
     df = yf.download(sym, interval=interval, period=period,
                      progress=False, auto_adjust=False)
     if isinstance(df.columns, pd.MultiIndex):
@@ -65,61 +108,65 @@ def get(sym, interval, period):
     return df
 
 
-def rs(df, rule):
-    return df.resample(rule).agg(
+def rs(df, rule, offset="0h"):
+    return df.resample(rule, offset=offset).agg(
         {"o": "first", "h": "max", "l": "min", "c": "last"}).dropna()
 
 
-def load_all(sym):
-    h1 = get(sym, "1h", "1mo")
-    m5 = get(sym, "5m", "5d")
-    h4_live = rs(h1, "4h")                      # includes forming candle
-    data = {                                    # closed candles only
-        "4h": h4_live.iloc[:-1],
-        "1h": h1.iloc[:-1],
-        "30min": rs(m5, "30min").iloc[:-1],
-        "15min": rs(m5, "15min").iloc[:-1],
-        "5min": m5.iloc[:-1],
-    }
-    return data, h4_live
+# ---------- fetch ----------
+def fetch_h4_live(cfg):
+    tvsym, exch, ysym = cfg
+    if TvDatafeed:
+        try:
+            return tv_get(tvsym, exch, "4h", 60), "tv"
+        except Exception as e:
+            print("TV fail:", repr(e)[:150])
+    h1 = get_y(ysym, "1h", "1mo")
+    return rs(h1, "4h", H4_OFFSET.get(ysym, "0h")), "yahoo"
 
 
+def fetch_zones(cfg, src, h4_live):
+    tvsym, exch, ysym = cfg
+    data = {"4h": h4_live.iloc[:-1]}
+    if src == "tv":
+        for tf in TFS[1:]:
+            data[tf] = tv_get(tvsym, exch, tf, 120).iloc[:-1]
+    else:
+        h1 = get_y(ysym, "1h", "1mo")
+        m5 = get_y(ysym, "5m", "5d")
+        data["1h"] = h1.iloc[:-1]
+        data["30min"] = rs(m5, "30min").iloc[:-1]
+        data["15min"] = rs(m5, "15min").iloc[:-1]
+        data["5min"] = m5.iloc[:-1]
+    return data
+
+
+# ---------- CRT sweep ----------
 def detect_live(h4_live):
-    """Forming 4H candle already crossed previous high/low."""
-    p, c = h4_live.iloc[-2], h4_live.iloc[-1]
+    p, c = h4_live.iloc[-2], h4_live.iloc[-1]       # candle 1, candle 2
     up, dn = c.h > p.h, c.l < p.l
-    if up and not dn:
-        return "bearish", c.name, p
     if dn and not up:
-        return "bullish", c.name, p
+        return "buy", c.name, p
+    if up and not dn:
+        return "sell", c.name, p
     return None
 
 
-def detect_closed(h4_live):
-    """Last completed 4H candle swept and closed back inside."""
-    h4 = h4_live.iloc[:-1]
-    p, c = h4.iloc[-2], h4.iloc[-1]
-    if c.h > p.h and c.c < p.h and not c.l < p.l:
-        return "bearish", c.name, p
-    if c.l < p.l and c.c > p.l and not c.h > p.h:
-        return "bullish", c.name, p
-    return None
-
-
+# ---------- FVG / OB (direction aligned) ----------
 def find_fvg(df, d):
     x = df.iloc[-LOOKBACK:]
     for i in range(len(x) - 1, 1, -1):
         a, c = x.iloc[i - 2], x.iloc[i]
-        if d == "bullish" and c.l > a.h:
+        if d == "buy" and c.l > a.h:
             lo, hi = a.h, c.l
-        elif d == "bearish" and c.h < a.l:
+        elif d == "sell" and c.h < a.l:
             lo, hi = c.h, a.l
         else:
             continue
         after = x.iloc[i + 1:]
         filled = (len(after) > 0) and (
-            (d == "bullish" and (after.l <= lo).any()) or
-            (d == "bearish" and (after.h >= hi).any()))
+            (d == "buy" and (after.l <= lo).any()) or
+            (d == "sell" and (after.h >= hi).any()))
         if not filled:
             return lo, hi
     return None
@@ -132,84 +179,83 @@ def find_ob(df, d):
     for i in range(len(x) - 1, 0, -1):
         k, p = x.iloc[i], x.iloc[i - 1]
         strong = body.iloc[i] > 1.5 * avg
-        if d == "bullish" and p.c < p.o and k.c > k.o and strong and k.c > p.h:
+        if d == "buy" and p.c < p.o and k.c > k.o and strong and k.c > p.h:
             lo, hi = p.l, p.h
-        elif d == "bearish" and p.c > p.o and k.c < k.o and strong and k.c < p.l:
+        elif d == "sell" and p.c > p.o and k.c < k.o and strong and k.c < p.l:
             lo, hi = p.l, p.h
         else:
             continue
         after = x.iloc[i + 1:]
         mitigated = (len(after) > 0) and (
-            (d == "bullish" and (after.l < lo).any()) or
-            (d == "bearish" and (after.h > hi).any()))
+            (d == "buy" and (after.l < lo).any()) or
+            (d == "sell" and (after.h > hi).any()))
         if not mitigated:
             return lo, hi
     return None
 
 
-def build_alert(name, d, t, p, kind, price, data):
-    if d == "bearish":
-        head = f"⚡ {name} – CRT 4H BSL (high) sweep"
-        bias = "🔴 SELL-side bias"
-        level, target = p.h, p.l
+# ---------- alert text (simple) ----------
+def build_alert(name, d, p, src, data):
+    now = pd.Timestamp.now(tz=IST)
+    if d == "buy":
+        head = f"🟢 {name} – BUY SIDE"
+        what, level = "4H low sweep", p.l
     else:
-        head = f"⚡ {name} – CRT 4H SSL (low) sweep"
-        bias = "🟢 BUY-side bias"
-        level, target = p.l, p.h
-    status = ("⏳ CROSSED – 4H candle innum close aagala"
-              if kind == "live" else
-              "✅ CONFIRMED – 4H candle range kulla thirumba close aachu")
-    lines = [head, status, f"{bias} | Level swept: {level:.2f}",
-             f"Price: {price:.2f}",
-             f"CRT range: {p.h:.2f} – {p.l:.2f} | 50%: {(p.h + p.l) / 2:.2f}",
-             f"Target: {target:.2f}",
-             f"4H candle: {t:%Y-%m-%d %H:%M} UTC", ""]
-    found = False
-    for tf in TFS:
-        fvg, ob = find_fvg(data[tf], d), find_ob(data[tf], d)
-        parts = []
-        if fvg:
-            parts.append(f"FVG {fvg[0]:.2f} – {fvg[1]:.2f}")
-        if ob:
-            parts.append(f"OB {ob[0]:.2f} – {ob[1]:.2f}")
-        if parts:
-            found = True
-            lines.append(f"{tf.replace('min', 'm')}: " + " | ".join(parts))
-    if not found:
-        lines.append("FVG/OB: entha timeframe-layum illa")
+        head = f"🔴 {name} – SELL SIDE"
+        what, level = "4H high sweep", p.h
+    lines = [head,
+             f"{what} | {now:%d %b %H:%M} IST",
+             f"Swept: {level:.2f}"]
+    if data:
+        zl = []
+        for tf in TFS:
+            fvg, ob = find_fvg(data[tf], d), find_ob(data[tf], d)
+            parts = []
+            if fvg:
+                parts.append(f"FVG {fvg[0]:.1f}–{fvg[1]:.1f}")
+            if ob:
+                parts.append(f"OB {ob[0]:.1f}–{ob[1]:.1f}")
+            if parts:
+                zl.append(f"{tf.replace('min', 'm')}: " + " | ".join(parts))
+        if zl:
+            lines += [""] + zl
+    if src != "tv":
+        lines += ["", "⚠️ Yahoo data (TradingView kidaikala)"]
     return "\n".join(lines)
 
 
+# ---------- main ----------
 def main():
-    first_run = not os.path.exists(STATE_FILE)
     seen = []
-    if not first_run:
+    if os.path.exists(STATE_FILE):
         with open(STATE_FILE) as f:
             seen = json.load(f)
     else:
-        tg("✅ CRT sweep alert bot started (live mode)")
+        tg("✅ CRT sweep bot started")
         save_state(seen)
 
     end = time.time() + RUN_SECONDS
     while time.time() < end:
-        for name, sym in SYMBOLS.items():
+        for name, cfg in SYMBOLS.items():
             try:
-                data, h4_live = load_all(sym)
-                price = h4_live.iloc[-1].c
-                for kind, fn in (("live", detect_live),):
-                    r = fn(h4_live)
-                    if not r:
-                        continue
-                    d, t, p = r
-                    key = f"{name}|{t}|{d}|{kind}"
-                    if key in seen:
-                        continue
-                    seen.append(key)
-                    seen = seen[-300:]
-                    tg(build_alert(name, d, t, p, kind, price, data))
-                    save_state(seen)
+                h4_live, src = fetch_h4_live(cfg)
+                r = detect_live(h4_live)
+                if not r:
+                    continue
+                d, t, p = r
+                key = f"{name}|{t}|{d}"
+                if key in seen:
+                    continue
+                seen = (seen + [key])[-300:]
+                try:
+                    data = fetch_zones(cfg, src, h4_live)
+                except Exception as e:
+                    print("zones fail:", repr(e)[:150])
+                    data = None
+                tg(build_alert(name, d, p, src, data))
+                save_state(seen)
             except Exception as e:
-                print(name, "error:", e)
+                print(name, "error:", repr(e)[:200])
         time.sleep(INTERVAL)
 
 
